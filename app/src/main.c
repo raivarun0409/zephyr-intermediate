@@ -1,133 +1,90 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
-#include <zephyr/sys/atomic.h>
-#include <zephyr/tracing/tracing.h>
 
-LOG_MODULE_REGISTER(homework, LOG_LEVEL_INF);
+LOG_MODULE_REGISTER(demo, LOG_LEVEL_DBG);
 
-#define STACK_SIZE            2048
-#define CONTROL_PRIORITY         7
-#define MAINTENANCE_PRIORITY     8
-#define EVENT_PERIOD_MS        250
-#define MAINTENANCE_LOAD_US  45000
-#define CONTROL_DEADLINE_US   10000
+#define STACK_SIZE 1024
 
-struct control_event {
-    uint32_t seq;
-    uint32_t ready_cycles;
-};
+#define PRIO_A      5
+#define PRIO_B      5
+#define INCREMENTS  1000000
 
-K_MSGQ_DEFINE(control_queue, sizeof(struct control_event), 4, 4);
-K_SEM_DEFINE(maintenance_start, 0, 1);
-static atomic_t deadline_misses;
+K_THREAD_STACK_DEFINE(stack_a, STACK_SIZE);
+K_THREAD_STACK_DEFINE(stack_b, STACK_SIZE);
+static struct k_thread thread_a_data;
+static struct k_thread thread_b_data;
 
-/* ================================================================== */
-/*  Timer expiry: creates one control event                           */
-/* ================================================================== */
+static struct k_sem done_sem;
+static struct k_mutex counter_mutex;
+static volatile uint32_t counter=0;
 
-static void event_timer_expiry(struct k_timer *timer)
+void worker_fn(void *p1, void *p2, void *p3)
 {
-    ARG_UNUSED(timer);
+    const char *name = k_thread_name_get(k_current_get());
+    bool use_mutex = (bool)(uintptr_t)p1;
 
-    static uint32_t seq;
-    struct control_event event = {
-        .seq = seq++,
-        .ready_cycles = k_cycle_get_32(),
-    };
-
-    /* Timer expiry runs in interrupt context, so never wait here. */
-    int ret = k_msgq_put(&control_queue, &event, K_NO_WAIT);
-
-    if (ret != 0) {
-        atomic_inc(&deadline_misses);
-        sys_trace_named_event("control_drop", event.seq,
-                              atomic_get(&deadline_misses));
-        LOG_WRN_RATELIMIT("[PRODUCER] dropped seq=%u deadline_misses=%d",
-                          event.seq, atomic_get(&deadline_misses));
-        return;
-    }
-
-    LOG_INF("[PRODUCER] released seq=%u ready_cycles=%u",
-            event.seq, event.ready_cycles);
-    sys_trace_named_event("control_release", event.seq, event.ready_cycles);
-
-    /* Both threads become ready when the timer interrupt returns. */
-    k_sem_give(&maintenance_start);
-}
-
-K_TIMER_DEFINE(event_timer, event_timer_expiry, NULL);
-
-/* ================================================================== */
-/*  Control thread                                                   */
-/* ================================================================== */
-
-static void control_fn(void *p1, void *p2, void *p3)
-{
-    ARG_UNUSED(p1); ARG_UNUSED(p2); ARG_UNUSED(p3);
-
-    while (true) {
-        struct control_event event;
-        int ret = k_msgq_get(&control_queue, &event, K_FOREVER);
-
-        if (ret != 0) {
-            LOG_ERR("[CONTROL] receive failed: %d", ret);
-            continue;
+    for (int i=0; i < INCREMENTS; i++) {
+        if (use_mutex) {
+            k_mutex_lock(&counter_mutex, K_FOREVER);
         }
-
-        uint32_t response_cycles = k_cycle_get_32() - event.ready_cycles;
-        uint32_t response_us = k_cyc_to_us_ceil32(response_cycles);
-        bool missed_deadline =
-            response_cycles > k_us_to_cyc_floor32(CONTROL_DEADLINE_US);
-        atomic_val_t misses = atomic_get(&deadline_misses);
-
-        if (missed_deadline) {
-            misses = atomic_inc(&deadline_misses) + 1;
-            LOG_WRN_RATELIMIT("[CONTROL] deadline miss seq=%u response_us=%u "
-                              "deadline_us=%u total_misses=%d",
-                              event.seq, response_us, CONTROL_DEADLINE_US, misses);
+        counter++;
+        if (use_mutex) {
+            k_mutex_unlock(&counter_mutex);
         }
-
-        sys_trace_named_event("control_start", event.seq, response_us);
-        LOG_INF("[CONTROL] started seq=%u response_us=%u deadline_us=%u result=%s "
-                "deadline_misses=%d",
-                event.seq, response_us, CONTROL_DEADLINE_US,
-                missed_deadline ? "MISS" : "PASS", misses);
     }
+
+    LOG_INF("[%s] finished its work", name);
+    k_sem_give(&done_sem);
 }
 
-/* ================================================================== */
-/*  Background maintenance thread                                    */
-/* ================================================================== */
-
-static void maintenance_fn(void *p1, void *p2, void *p3)
+static uint32_t run_phase(bool use_mutex)
 {
-    ARG_UNUSED(p1); ARG_UNUSED(p2); ARG_UNUSED(p3);
+    const char *phase = use_mutex ? "protected" : "unprotected";
 
-    while (true) {
-        k_sem_take(&maintenance_start, K_FOREVER);
+    counter = 0;
+    LOG_INF("--- %s run, expected final counter value: %u ---",
+        phase, INCREMENTS*2);
 
-        /* This work is important, but it has no short deadline. */
-        k_busy_wait(MAINTENANCE_LOAD_US);
+    k_thread_create(&thread_a_data, stack_a, K_THREAD_STACK_SIZEOF(stack_a),
+                    worker_fn, (void *)(uintptr_t)use_mutex, NULL, NULL,
+                    PRIO_A, 0, K_NO_WAIT);
+    k_thread_name_set(&thread_a_data, "thread_a");
+    k_thread_create(&thread_b_data, stack_b, K_THREAD_STACK_SIZEOF(stack_b),
+                    worker_fn, (void *)(uintptr_t)use_mutex, NULL, NULL,
+                    PRIO_B, 0, K_NO_WAIT);
+    k_thread_name_set(&thread_b_data, "thread_b");
+
+    k_sem_take(&done_sem, K_FOREVER);
+    k_sem_take(&done_sem, K_FOREVER);
+
+    k_msleep(50);
+
+    LOG_INF("[%s] actual final counter value: %u", phase, counter);
+
+    if (counter == INCREMENTS*2) {
+        LOG_WRN("[%s] No race this run!", phase);
     }
+    else {
+        LOG_ERR("[%s] Race condition detected! Lost %u updates!",
+            phase, INCREMENTS*2 - counter);
+    }
+
+    return counter;
 }
-
-K_THREAD_DEFINE(control, STACK_SIZE, control_fn,
-                NULL, NULL, NULL, CONTROL_PRIORITY, 0, 0);
-
-K_THREAD_DEFINE(maintenance, STACK_SIZE, maintenance_fn,
-                NULL, NULL, NULL, MAINTENANCE_PRIORITY, 0, 0);
 
 int main(void)
 {
-    k_thread_name_set(control, "control");
-    k_thread_name_set(maintenance, "maintenance");
+    k_mutex_init(&counter_mutex);
+    k_sem_init(&done_sem, 0, 2);
 
-    LOG_INF("=== L6 Homework: Runtime Investigation ===");
-    LOG_INF("Control start response-time guarantee: <= %u us", CONTROL_DEADLINE_US);
-    LOG_INF("Priorities: control=%d maintenance=%d (lower number is higher)",
-            CONTROL_PRIORITY, MAINTENANCE_PRIORITY);
+    LOG_INF("Counter unprotected - running...");
+    uint32_t unprotected = run_phase(false);
+    LOG_INF("Counter protected with mutex - running...");
+    uint32_t protected = run_phase(true);
 
-    k_timer_start(&event_timer, K_MSEC(500), K_MSEC(EVENT_PERIOD_MS));
+
+    LOG_INF("Comparison: unprotected=%u protected=%u expected=%u",
+        unprotected, protected, INCREMENTS*2);
 
     return 0;
 }
