@@ -1,170 +1,127 @@
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
-#include <zephyr/task_wdt/task_wdt.h>
+#include <zephyr/tracing/tracing.h>
 
-LOG_MODULE_REGISTER(homework, LOG_LEVEL_DBG);
+LOG_MODULE_REGISTER(homework, LOG_LEVEL_INF);
 
-#define PRODUCER_PRIORITY       4
-#define CONSUMER_PRIORITY       5
-#define HEALTH_PRIORITY         6
-#define HEALTH_PERIOD           200
-#define PRODUCER_PERIOD         150
-#define CONSUMER_WORK_MS        50
-#define CONSUMER_GET_TIMEOUT_MS 500
-#define STACK_SIZE              1024
+#define STACK_SIZE            2048
+#ifndef CONTROL_PRIORITY                // original: 7, override: -DEXTRA_CFLAGS=-DCONTROL_PRIORITY=7
+#define CONTROL_PRIORITY         3      // set higher priority than maintenance thread
+#endif
+#define MAINTENANCE_PRIORITY     4
+#define EVENT_PERIOD_MS        250
+#define MAINTENANCE_LOAD_US  45000
+#define CONTROL_DEADLINE_MS     10      // deadline for starting control thread
+#define WARNING_INTERVAL_MS   1000      // rate-limiting warning printout
 
-#define SENSOR_QUEUE_SIZE       12
-#define USAGE_WARN_LEVEL        ((SENSOR_QUEUE_SIZE * 3) / 4)
-
-#define WDT_TIMEOUT_MS          1000
-#define STUCK_AFTER_ITEMS       20
-#define STUCK_DURATION_MS       3000
-
-
-struct sensor_data {
-    int32_t data;
-    uint32_t timestamp_ms;
+struct control_event {
     uint32_t seq;
+    uint32_t ready_ms;
 };
 
-K_MSGQ_DEFINE(sensor_queue, sizeof(struct sensor_data), SENSOR_QUEUE_SIZE, 4);
+K_MSGQ_DEFINE(control_queue, sizeof(struct control_event), 4, 4);
+K_SEM_DEFINE(maintenance_start, 0, 1);
 
-// fires when consumer doesn't feed WDT in time
-void wdt_callback(int channel_id, void *user_data)
+/* ================================================================== */
+/*  Timer expiry: creates one control event                           */
+/* ================================================================== */
+
+static void event_timer_expiry(struct k_timer *timer)
 {
-    LOG_WRN("[WDT] THREAD STUCK! Channel: %d, name: %s, queue used: %u/%u",
-            channel_id,
-            k_thread_name_get((k_tid_t)user_data),
-            k_msgq_num_used_get(&sensor_queue),
-            SENSOR_QUEUE_SIZE);
+    ARG_UNUSED(timer);
+
+    static uint32_t seq;
+    struct control_event event = {
+        .seq = seq++,
+        .ready_ms = k_uptime_get_32(),
+    };
+
+    /* Timer expiry runs in interrupt context, so never wait here. */
+    int ret = k_msgq_put(&control_queue, &event, K_NO_WAIT);
+
+    if (ret != 0) {
+        return;
+    }
+
+    /* Both threads become ready when the timer interrupt returns. */
+    k_sem_give(&maintenance_start);
+
+    /* TODO: Add an application trace event for this sequence. */
+    sys_trace_named_event("ctl_thr_ready", event.seq, event.ready_ms);
 }
 
-// Producer - putting 1 sample into the queue per PRODUCER_PERIOD ms (default 150)
-static void sensor_thread_fn(void *p1, void *p2, void *p3)
+K_TIMER_DEFINE(event_timer, event_timer_expiry, NULL);
+
+/* ================================================================== */
+/*  Control thread                                                   */
+/* ================================================================== */
+
+static void control_fn(void *p1, void *p2, void *p3)
 {
     ARG_UNUSED(p1); ARG_UNUSED(p2); ARG_UNUSED(p3);
 
-    uint32_t seq = 0;
-    k_thread_name_set(k_current_get(), "producer");
+    uint32_t missed = 0;
+    uint32_t last_warn_ms = 0;
 
-    while (1) {
-        struct sensor_data item = {
-            .data = (int32_t)((seq * 10U) % 1000U),
-            .timestamp_ms = k_uptime_get_32(),
-            .seq = seq,
-        };
+    while (true) {
+        struct control_event event;
+        int ret = k_msgq_get(&control_queue, &event, K_FOREVER);
 
-        int ret = k_msgq_put(&sensor_queue, &item, K_NO_WAIT);
-        if (ret == 0) {
-            LOG_INF("[PROD] seq=%u, used %u/%u",
-                    item.seq,
-                    k_msgq_num_used_get(&sensor_queue),
-                    SENSOR_QUEUE_SIZE);
-        }
-        else {
-            LOG_WRN("[PROD] queue full -> dropping seq=%u, used %u/%u",
-                    item.seq,
-                    k_msgq_num_used_get(&sensor_queue),
-                    SENSOR_QUEUE_SIZE);
-        }
-        seq++;
-        k_msleep(PRODUCER_PERIOD);
-    }
-}
-
-
-// Consumer - feeds WDT after processing each item.
-/* After STUCK_AFTER_ITEMS items it sleeps STUCK_DURATION_MS to trigger the WDT and fill the queue.
- * Missed WDT feeds cause the WDT callback to fire signalling stuck consumer after WDT_TIMEOUT_MS.
- * (As the queue reaches up to 75% usage the queue health thread should warn about the queue filling up)
- * Queue fills up and the newest samples are dropped by the producer.
- * After STUCK_DURATION_MS the consumer recovers, processes the samples again and feeds the WDT,
- * which causes the queue to gradually empty up. No more samples are being dropped.
- */
-static void consumer_thread_fn(void *p1, void *p2, void *p3)
-{
-    ARG_UNUSED(p1); ARG_UNUSED(p2); ARG_UNUSED(p3);
-
-    struct sensor_data item;
-    uint32_t count = 0;
-
-    k_thread_name_set(k_current_get(), "consumer");
-
-    task_wdt_init(NULL);
-    int wdt_chan = task_wdt_add(WDT_TIMEOUT_MS,
-                    wdt_callback,
-                    (void *)k_current_get()
-                );
-
-    if (wdt_chan < 0) {
-        LOG_ERR("[CONSUMER] Watchdog channel not registered!");
-    }
-    else {
-        task_wdt_feed(wdt_chan);
-    }
-
-    while (1) {
-        if (k_msgq_get(&sensor_queue, &item, K_MSEC(CONSUMER_GET_TIMEOUT_MS)) != 0) {
+        if (ret != 0) {
+            LOG_ERR("[CONTROL] receive failed: %d", ret);
             continue;
         }
 
-        LOG_INF("[CONSUMER] seq=%u data=%d age=%ums",
-                item.seq, item.data,
-                k_uptime_get_32() - item.timestamp_ms);
-        k_msleep(CONSUMER_WORK_MS);         // simulating processing delay
-        count++;
 
-        if (wdt_chan >= 0) {
-            task_wdt_feed(wdt_chan);
+        /* Guarantee: control work starts within DEADLINE_MS of ready_ms */
+        uint32_t now = k_uptime_get_32();
+        uint32_t latency = now - event.ready_ms;
+
+        if (latency > CONTROL_DEADLINE_MS) {
+            missed++;
+            if (last_warn_ms == 0 || now - last_warn_ms >= WARNING_INTERVAL_MS) {
+                LOG_WRN("[CONTROL] deadline miss seq=%u latency=%u missed=%u/%u",
+                        event.seq, latency, missed, event.seq + 1);
+                last_warn_ms = now;
+            }
         }
 
-        if (count == STUCK_AFTER_ITEMS) {
-            LOG_WRN("[CONSUMER] simulating stall for %d ms (WDT timeout %d ms)",
-                    STUCK_DURATION_MS, WDT_TIMEOUT_MS);
-            k_msleep(STUCK_DURATION_MS);    // simulating consumer stall
-            LOG_WRN("[CONSUMER] resumed, backlog %u/%u",
-                    k_msgq_num_used_get(&sensor_queue), SENSOR_QUEUE_SIZE);
-        }
+        LOG_INF("[CONTROL] processed seq=%u latency=%u missed=%u/%u",
+            event.seq, latency, missed, event.seq + 1);
+
+        sys_trace_named_event("ctl_thr_complete", event.seq, latency);
     }
 }
 
+/* ================================================================== */
+/*  Background maintenance thread                                    */
+/* ================================================================== */
 
-void health_fn(void *p1, void *p2, void *p3)
+static void maintenance_fn(void *p1, void *p2, void *p3)
 {
     ARG_UNUSED(p1); ARG_UNUSED(p2); ARG_UNUSED(p3);
 
-    while (1) {
-        uint32_t used = k_msgq_num_used_get(&sensor_queue);
+    while (true) {
+        k_sem_take(&maintenance_start, K_FOREVER);
 
-        if (used >= USAGE_WARN_LEVEL) {
-            LOG_WRN("[HEALTH] queue used: %u/%u (>=75%%)",
-                    used, SENSOR_QUEUE_SIZE);
-        }
-        else {
-            LOG_INF("[HEALTH] queue used: %u/%u",
-                    used, SENSOR_QUEUE_SIZE);
-        }
-
-        k_msleep(HEALTH_PERIOD);
+        /* This work is important, but it has no short deadline. */
+        k_busy_wait(MAINTENANCE_LOAD_US);
     }
 }
 
+K_THREAD_DEFINE(control, STACK_SIZE, control_fn,
+                NULL, NULL, NULL, CONTROL_PRIORITY, 0, 0);
 
-K_THREAD_DEFINE(sensor_thread, STACK_SIZE, sensor_thread_fn,
-                NULL, NULL, NULL, PRODUCER_PRIORITY, 0, 0);
-
-K_THREAD_DEFINE(consumer_thread, STACK_SIZE, consumer_thread_fn,
-                NULL, NULL, NULL, CONSUMER_PRIORITY, 0, 0);
-
-K_THREAD_DEFINE(health_thread, STACK_SIZE, health_fn,
-                NULL, NULL, NULL, HEALTH_PRIORITY, 0, 0);
-
+K_THREAD_DEFINE(maintenance, STACK_SIZE, maintenance_fn,
+                NULL, NULL, NULL, MAINTENANCE_PRIORITY, 0, 0);
 
 int main(void)
 {
-    LOG_INF("=== L5 HW: Resource Constraints and Reliability ===");
-    LOG_INF("sensor produces every %dms, consumer stalls for %dms after %d items (WDT %dms)",
-            PRODUCER_PERIOD, STUCK_DURATION_MS, STUCK_AFTER_ITEMS, WDT_TIMEOUT_MS);
+    LOG_INF("=== L6 Homework: Runtime Investigation ===");
+    LOG_INF("Control work must start within 10 ms");
+    LOG_INF("Inspect, measure, trace, explain, and correct the delay");
+
+    k_timer_start(&event_timer, K_MSEC(500), K_MSEC(EVENT_PERIOD_MS));
 
     return 0;
 }
